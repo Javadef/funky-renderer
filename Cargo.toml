@@ -14,3 +14,11 @@ glam = "0.29"
 parking_lot = "0.12"
 rayon = "1.11"
 num_cpus = "1.16"
+gltf = "1.4"
+image = "0.25"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
