@@ -70,64 +70,46 @@ struct ShadowResult {
     float kernel_radius_texels;     // PCF/PCSS kernel radius
 };
 
-float compute_contact_shadow(float3 world_pos, float3 normal_ws, float3 light_dir, float2 screen_pos) {
-    if (!is_contact_shadows_enabled()) {
-        return 1.0;
+// Simple shadow map lookup with PCF filtering.
+// Uses cascade 0 only (single directional shadow map).
+// Camera-independent: renders from light's perspective, not the camera's.
+float compute_shadow_map(float3 world_pos, float3 normal_ws, float3 light_dir) {
+    // Transform world position to light clip space
+    float4 light_clip = mul(frame.light_view_proj[0], float4(world_pos, 1.0));
+    float3 light_ndc = light_clip.xyz / light_clip.w;
+
+    // Convert to shadow map UV ([-1,1] → [0,1])
+    float2 shadow_uv = light_ndc.xy * 0.5 + 0.5;
+
+    // Out of shadow map bounds → fully lit
+    if (any(shadow_uv < 0.0) || any(shadow_uv > 1.0)) return 1.0;
+
+    // The depth to compare against (fragment's depth in light space)
+    float frag_depth = light_ndc.z;
+
+    // Normal-offset bias to prevent shadow acne on surfaces facing the light
+    float NdotL = max(dot(normal_ws, light_dir), 0.0);
+    float bias = 0.002 + 0.003 * (1.0 - NdotL);
+
+    // 3x3 PCF for soft shadow edges
+    float2 texel_size = frame.shadow_map_size.zw; // 1/shadow_map_size
+    float shadow = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y) {
+        [unroll]
+        for (int x = -1; x <= 1; ++x) {
+            float2 offset = float2(x, y) * texel_size;
+            // SamplerComparisonState: returns 1 if frag_depth - bias < shadow_map_depth
+            shadow += shadow_map.SampleCmpLevelZero(
+                shadow_sampler,
+                float3(shadow_uv + offset, 0.0),  // cascade 0 = array layer 0
+                frag_depth - bias
+            );
+        }
     }
+    shadow /= 9.0;
 
-    float NdotL = dot(normal_ws, light_dir);
-    if (NdotL <= 0.0) {
-        return 1.0;
-    }
-
-    // Contact shadows add micro-detail at edges/silhouettes.
-    // Near the shadow terminator (low NdotL), smooth curved surfaces have
-    // no micro-detail — the terminator is just diffuse falloff.
-    // Fade out contact shadows there to prevent self-intersection artifacts.
-    // Wide fade range (up to 0.5) ensures the hairy band is fully eliminated.
-    float terminator_fade = smoothstep(0.15, 0.5, NdotL);
-    if (terminator_fade < 0.01) {
-        return 1.0;
-    }
-
-    float max_dist = max(get_contact_shadow_max_distance(), 0.0);
-    uint steps = max(get_contact_shadow_steps(), 1u);
-    // Increase thickness to avoid self-intersection on curved surfaces
-    float thickness = max(get_contact_shadow_thickness(), 0.002);
-
-    float jitter = interleaved_gradient_noise_animated(screen_pos, get_frame_index());
-
-    // The library function already applies a normal offset internally,
-    // so we pass the original world_pos (no double-offset).
-
-    // Reuse the library raymarch implementation, but in view-depth space (compatible with our
-    // reciprocal view-depth prepass buffer).
-    DepthRayMarchResult r = raymarch_contact_shadow_viewdepth_rcp(
-        world_pos,
-        normal_ws,
-        light_dir,
-        max_dist,
-        frame.view,
-        frame.proj,
-        scene_depth_rcp,
-        depth_sampler_linear,
-        depth_sampler_nearest,
-        jitter,
-        steps,
-        4u,
-        thickness
-    );
-
-    if (!r.hit) {
-        return 1.0;
-    }
-
-    // Weight shadow by hit distance (far hits = weaker) and penetration depth
-    float strength = 1.0 - smoothstep(0.0, 0.7, r.hit_t);
-    float penetration_fade = 1.0 - smoothstep(0.0, 1.0, r.hit_penetration_frac);
-
-    float shadow_amount = strength * penetration_fade * terminator_fade * 0.9;
-    return 1.0 - shadow_amount;
+    return shadow;
 }
 
 // ============================================================================
@@ -501,44 +483,10 @@ float4 main(PSInput input) : SV_Target {
     float wrap = 0.5;
     float diff_wrap = saturate((NdotL + wrap) / ((1.0 + wrap) * (1.0 + wrap)));
 
+    // Shadow map: camera-independent directional light shadow
     float shadow = 1.0;
     if (diff_wrap > 0.0) {
-        int c0, c1;
-        float t;
-        select_cascade_blend(input.view_depth, c0, c1, t);
-
-        float2 screen_pos = input.position.xy;
-        ShadowResult s0 = compute_shadow(c0, input.world_pos, normal, max(NdotL, 0.0), screen_pos);
-
-        if (t > 0.0 && c1 != c0) {
-            ShadowResult s1 = compute_shadow(c1, input.world_pos, normal, max(NdotL, 0.0), screen_pos);
-            s0 = mix_shadow_result(s0, s1, t);
-        }
-
-        shadow = s0.value;
-
-        // Contact shadows
-        float contact = compute_contact_shadow(input.world_pos, normal, light_dir, screen_pos);
-        shadow = min(shadow, contact);
-
-        // Shadow TAA: temporally accumulate and stabilize
-        s0.value = shadow;
-        uint2 hist_dims;
-        shadow_history_write.GetDimensions(hist_dims.x, hist_dims.y);
-        float2 screen_size = float2(hist_dims);
-        shadow = apply_shadow_taa(
-            s0,
-            input.world_pos,
-            input.clip_pos,
-            input.prev_clip_pos,
-            screen_pos,
-            screen_size
-        );
-
-        // Fade shadows to fully-lit near the last cascade's far boundary
-        // so they don't abruptly cut off at cam_far
-        float fade = shadow_cascade_fade(input.view_depth);
-        shadow = lerp(1.0, shadow, fade);
+        shadow = compute_shadow_map(input.world_pos, normal, light_dir);
     }
 
     float3 base_color = tex_color.rgb * input.color;

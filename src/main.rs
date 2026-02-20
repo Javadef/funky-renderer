@@ -9,7 +9,6 @@ use glam;
 use renderer::{FrameConstants, PushConstants, VulkanRenderer, MAX_FRAMES_IN_FLIGHT};
 use gltf_renderer::GltfRenderer;
 use multithreading::MultiThreadedRenderer;
-use shadow_pass::CASCADE_COUNT;
 
 use ash::vk;
 use winit::application::ApplicationHandler;
@@ -98,90 +97,7 @@ struct InputState {
 // Cascade shadow map helpers
 // ---------------------------------------------------------------------------
 
-/// Cascade split distances (view-space depth) using practical split scheme.
-fn cascade_splits(near: f32, far: f32, lambda: f32) -> [f32; CASCADE_COUNT] {
-    let mut splits = [0.0f32; CASCADE_COUNT];
-    for i in 0..CASCADE_COUNT {
-        let p = (i + 1) as f32 / CASCADE_COUNT as f32;
-        let log = near * (far / near).powf(p);
-        let uniform = near + (far - near) * p;
-        splits[i] = lambda * log + (1.0 - lambda) * uniform;
-    }
-    splits
-}
-
-/// Build a stabilized orthographic light-view-projection matrix for one cascade.
-///
-/// Key stabilization techniques to eliminate shadow shimmer:
-/// 1. **Sphere-based bounds**: Use bounding sphere of the sub-frustum instead of
-///    tight AABB. This keeps the ortho box the same size regardless of camera
-///    rotation, preventing the cascade from resizing frame-to-frame.
-/// 2. **Texel snapping**: Snap the light-space origin to the texel grid so the
-///    shadow map doesn't shift by sub-texel amounts when the camera translates.
-fn cascade_light_vp(
-    inv_view_proj: glam::Mat4,
-    light_dir: glam::Vec3,
-    ndc_near: f32,
-    ndc_far: f32,
-) -> glam::Mat4 {
-    // 8 corners of the sub-frustum in NDC → world
-    let ndc_corners: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-    let mut world_corners = [glam::Vec3::ZERO; 8];
-    for (i, &(x, y)) in ndc_corners.iter().enumerate() {
-        let near_h = inv_view_proj * glam::Vec4::new(x, y, ndc_near, 1.0);
-        let far_h = inv_view_proj * glam::Vec4::new(x, y, ndc_far, 1.0);
-        world_corners[i] = near_h.truncate() / near_h.w;
-        world_corners[i + 4] = far_h.truncate() / far_h.w;
-    }
-
-    // Frustum center
-    let center = world_corners.iter().copied().sum::<glam::Vec3>() / 8.0;
-
-    // ---- Stabilization (1): Bounding sphere for rotation-invariant cascade size ----
-    // Instead of a tight AABB (which changes size as the camera rotates), use the
-    // radius of the bounding sphere of the sub-frustum. This guarantees the ortho
-    // box is always the same size.
-    let radius = world_corners
-        .iter()
-        .map(|c| (*c - center).length())
-        .fold(0.0_f32, f32::max);
-
-    // Light view — the eye position doesn't matter for ortho, but we place it
-    // far enough back along -light_dir to encompass casters.
-    let z_margin = 20.0_f32;
-    let light_view = glam::Mat4::look_at_rh(
-        center - light_dir * (radius + z_margin),
-        center,
-        glam::Vec3::Y,
-    );
-
-    // ---- Stabilization (2): Texel-snap the light-space origin ----
-    // The ortho box is always 2*radius wide/tall.  Compute texel size from that.
-    let world_units_per_texel = (radius * 2.0) / shadow_pass::SHADOW_MAP_SIZE as f32;
-
-    // Project center into light view and snap X/Y to the texel grid.
-    let center_ls = (light_view * center.extend(1.0)).truncate();
-    let snapped_x = (center_ls.x / world_units_per_texel).floor() * world_units_per_texel;
-    let snapped_y = (center_ls.y / world_units_per_texel).floor() * world_units_per_texel;
-
-    // Offset = how far the center shifted after snapping
-    let snap_offset_x = snapped_x - center_ls.x;
-    let snap_offset_y = snapped_y - center_ls.y;
-
-    // Build the ortho projection using the sphere radius (rotation-invariant)
-    // Tight depth range maximizes D32 precision for the scene.
-    let z_range = radius + z_margin;
-    let mut light_proj = glam::Mat4::orthographic_rh(
-        -radius, radius, -radius, radius, 0.01, z_range * 2.0,
-    );
-
-    // Apply the texel-snap offset to the projection matrix.
-    // This shifts the entire projection by the sub-texel delta.
-    light_proj.w_axis.x += snap_offset_x * light_proj.x_axis.x;
-    light_proj.w_axis.y += snap_offset_y * light_proj.y_axis.y;
-
-    light_proj * light_view
-}
+// Shadow system removed — cascade helpers deleted (shadows are disabled).
 
 /// Convert a linear depth split to NDC z (reverse-depth perspective_rh).
 fn depth_to_ndc_rh(depth: f32, near: f32, far: f32) -> f32 {
@@ -301,12 +217,10 @@ impl App {
             self.total_elapsed_time += dt;
             self.camera.update(&self.input, dt);
             
-            // Rotate duck around Y axis
-            let rotation_speed = 1.0; // radians per second
-            let rotation_angle = self.total_elapsed_time * rotation_speed;
-            let rotation = glam::Mat4::from_rotation_y(rotation_angle);
-            
-            // Recompute model matrix with rotation: scale * rotation * translate(-center)
+            // No rotation — keep model and ground plane static
+            let rotation = glam::Mat4::IDENTITY;
+
+            // Recompute model matrix (scale * rotation * translate(-center))
             self.model_matrix = glam::Mat4::from_scale(glam::Vec3::splat(self.model_scale))
                 * rotation
                 * glam::Mat4::from_translation(-self.model_center);
@@ -325,66 +239,40 @@ impl App {
 
             let light_dir = glam::Vec3::new(-0.3, -0.8, -0.5).normalize();
 
-            // ---- Compute cascade shadow map matrices ----
-            let cam_near = 0.1_f32;
-            let cam_far = 100.0_f32;
-            let splits = cascade_splits(cam_near, cam_far, 0.75);
-
-            // We need a non-flipped proj for frustum corner computation
-            let proj_unflipped = glam::Mat4::perspective_rh(
-                45.0_f32.to_radians(), aspect, cam_near, cam_far,
+            // ---- Simple directional shadow map (single cascade) ----
+            // Build an orthographic light-space view-proj that covers the scene.
+            // The scene is normalized to roughly [-2, 2] around the origin.
+            let light_center = glam::Vec3::ZERO; // scene center in world space
+            let light_eye = light_center - light_dir * 10.0; // back up along light dir
+            let light_view = glam::Mat4::look_at_rh(light_eye, light_center, glam::Vec3::Y);
+            let shadow_extent = 4.0; // half-size of ortho projection (world units)
+            let light_proj = glam::Mat4::orthographic_rh(
+                -shadow_extent, shadow_extent,
+                -shadow_extent, shadow_extent,
+                0.1, 25.0,
             );
-            let vp = proj_unflipped * view;
-            let inv_vp = vp.inverse();
+            let light_vp = light_proj * light_view;
 
-            let mut light_view_proj = [glam::Mat4::IDENTITY; CASCADE_COUNT];
-            let mut prev_split = cam_near;
-            for i in 0..CASCADE_COUNT {
-                let near_ndc = depth_to_ndc_rh(prev_split, cam_near, cam_far);
-                let far_ndc = depth_to_ndc_rh(splits[i], cam_near, cam_far);
-                light_view_proj[i] = cascade_light_vp(inv_vp, light_dir, near_ndc, far_ndc);
-                prev_split = splits[i];
-            }
-
+            let shadow_size = 2048.0_f32;
             let ubo = FrameConstants {
                 view,
                 proj,
                 camera_pos: self.camera.position.extend(1.0),
                 light_dir: (-light_dir).extend(0.0), // negate: shader expects surface-to-light
-                light_view_proj,
-                cascade_splits: glam::Vec4::new(splits[0], splits[1], splits[2], splits[3]),
-                shadow_map_size: glam::vec4(
-                    shadow_pass::SHADOW_MAP_SIZE as f32,
-                    shadow_pass::SHADOW_MAP_SIZE as f32,
-                    1.0 / shadow_pass::SHADOW_MAP_SIZE as f32,
-                    1.0 / shadow_pass::SHADOW_MAP_SIZE as f32,
-                ),
-                shadow_bias: glam::vec4(2.0, 0.002, 0.0, 0.0),
+                light_view_proj: [light_vp; 4], // same matrix for all cascades (only cascade 0 used)
+                cascade_splits: glam::vec4(100.0, 100.0, 100.0, 100.0),
+                shadow_map_size: glam::vec4(shadow_size, shadow_size, 1.0 / shadow_size, 1.0 / shadow_size),
+                shadow_bias: glam::vec4(1.0, 0.005, 0.0, 0.0),
                 // x=debug cascades, y=PCSS, z=shadow TAA, w=frame index
-                debug_flags: glam::vec4(
-                    0.0,                           // debug cascade vis off
-                    1.0,                           // PCSS enabled
-                    1.0,                           // shadow TAA enabled
-                    self.frame_count as f32,       // frame index for temporal jitter
-                ),
+                debug_flags: glam::vec4(0.0, 0.0, 0.0, self.frame_count as f32),
                 prev_view_proj: self.prev_view_proj,
-                // x=enabled, y=max distance, z=thickness, w=steps
-                // Tiny Glade approach: contact shadows via screen-space ray march
-                // handle edge/silhouette detail that shadow maps intentionally skip.
-                // Dual linear+point sampling (in raymarch.hlsl) eliminates acne.
-                contact_shadow_params: glam::vec4(1.0, 1.0, 0.15, 16.0),
+                // contact shadows disabled — using shadow map instead
+                contact_shadow_params: glam::vec4(0.0, 0.0, 0.0, 0.0),
             };
 
             // Store current VP for next frame's temporal reprojection
             self.prev_view_proj = proj * view;
             gltf.update_ubo(frame, &ubo);
-
-            // Update shadow history ping-pong descriptors for TAA
-            gltf.update_shadow_history_descriptors(
-                renderer.descriptor_sets[frame],
-                gltf.ground_descriptor_sets[frame],
-                self.frame_count,
-            );
 
             let push = PushConstants {
                 model: self.model_matrix,
@@ -401,33 +289,10 @@ impl App {
                 .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
                 .unwrap();
 
-            // ---- Shadow pass: render depth into cascade layers ----
-            if let Some(ref shadow) = gltf.shadow_pass {
+            // ---- Shadow pass: render scene from light's perspective ----
+            if let Some(ref shadow_pass) = gltf.shadow_pass {
                 let draw_params = gltf.draw_params();
-
-                // Transition shadow map: READ_ONLY → ATTACHMENT_OPTIMAL for writing
-                let barrier_to_write = vk::ImageMemoryBarrier::default()
-                    .image(gltf.shadow_image())
-                    .old_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::DEPTH,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: CASCADE_COUNT as u32,
-                    });
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-                    vk::DependencyFlags::empty(),
-                    &[], &[], &[barrier_to_write],
-                );
-
-                shadow.record(
+                shadow_pass.record(
                     device,
                     cmd,
                     renderer.descriptor_sets[frame],
@@ -438,8 +303,8 @@ impl App {
                     self.model_matrix,
                 );
 
-                // Transition shadow map: ATTACHMENT_OPTIMAL → READ_ONLY for sampling in main pass
-                let barrier_to_read = vk::ImageMemoryBarrier::default()
+                // Transition shadow map: DEPTH_STENCIL_ATTACHMENT → DEPTH_STENCIL_READ_ONLY
+                let barrier = vk::ImageMemoryBarrier::default()
                     .image(gltf.shadow_image())
                     .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                     .new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
@@ -450,16 +315,19 @@ impl App {
                         base_mip_level: 0,
                         level_count: 1,
                         base_array_layer: 0,
-                        layer_count: CASCADE_COUNT as u32,
+                        layer_count: 4,
                     });
                 device.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
                     vk::PipelineStageFlags::FRAGMENT_SHADER,
                     vk::DependencyFlags::empty(),
-                    &[], &[], &[barrier_to_read],
+                    &[],
+                    &[],
+                    &[barrier],
                 );
             }
+
 
             // ---- Depth prepass: full-resolution reciprocal view-depth ----
             if let Some(ref prepass) = gltf.depth_prepass {

@@ -607,11 +607,12 @@ DepthRayMarchResult raymarch_contact_shadow_viewdepth_rcp(
     float origin_scene_depth = 1.0 / max(origin_raw, 0.0001);
 
     // Thresholds scaled by view depth for distance independence.
-    float origin_threshold = origin_view_depth * 0.05;  // flat surface check
-    float ray_threshold    = origin_view_depth * 0.03;   // curved surface check
+    // Generous thresholds prevent the ray from hitting the surface it started on.
+    float origin_threshold = origin_view_depth * 0.12;  // flat surface check
+    float ray_threshold    = origin_view_depth * 0.08;   // curved surface check
 
-    // Normal offset to clear the surface for the first step.
-    float normal_offset = 0.03;
+    // Normal offset to clear the source surface for the first step.
+    float normal_offset = 0.08;
     float3 start_ws = world_pos + normal_ws * normal_offset;
     float3 end_ws = start_ws + light_dir * max_distance;
 
